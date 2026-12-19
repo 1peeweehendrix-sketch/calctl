@@ -1,0 +1,487 @@
+#!/usr/bin/python3
+import argparse
+import datetime as dt
+import sys
+import uuid
+import gi
+gi.require_version('ECal', '2.0')
+gi.require_version('EDataServer', '1.2')
+gi.require_version('ICalGLib', '3.0')
+from gi.repository import ECal, EDataServer, ICalGLib as I, GLib
+
+
+
+def add_event(argv):
+    p = argparse.ArgumentParser(prog='calctl add', description='Create a calendar event')
+    p.add_argument('title')
+    p.add_argument('--calendar', default=default_calendar(), help='calendar name or UID; defaults to configured calendar')
+    p.add_argument('--date', required=True, type=date_arg)
+    p.add_argument('--start', help='local time HH:MM')
+    p.add_argument('--end', help='local time HH:MM')
+    p.add_argument('--all-day', action='store_true')
+    p.add_argument('--repeat', choices=['daily', 'weekly'], help='repeat frequency')
+    p.add_argument('--interval', type=int, default=1, help='repeat every N days/weeks')
+    limit = p.add_mutually_exclusive_group()
+    limit.add_argument('--count', type=int, help='total occurrences including the first')
+    limit.add_argument('--until', type=date_arg, help='last allowed date, inclusive')
+    p.add_argument('--location', default='')
+    p.add_argument('--description', default='')
+    p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--allow-conflict', action='store_true', help='allow overlapping events')
+    a = p.parse_args(argv)
+    if not a.calendar:
+        p.error('set a default calendar or provide --calendar')
+    if not a.title.strip():
+        p.error('title must not be empty')
+    if not a.repeat and (a.count is not None or a.until is not None or a.interval != 1):
+        p.error('--count, --until and --interval require --repeat')
+    if a.interval < 1 or a.interval > 365:
+        p.error('--interval must be 1–365')
+    if a.count is not None and not 1 <= a.count <= 1000:
+        p.error('--count must be 1–1000')
+    if a.until is not None and a.until < a.date:
+        p.error('--until must be on or after the start date')
+    if a.repeat and a.count is None and a.until is None:
+        p.error('recurring events require --count or --until')
+    if a.all_day:
+        if a.start or a.end:
+            p.error('--all-day cannot be combined with --start or --end')
+        start = 'DTSTART;VALUE=DATE:' + a.date.strftime('%Y%m%d')
+        end = 'DTEND;VALUE=DATE:' + (a.date + dt.timedelta(days=1)).strftime('%Y%m%d')
+    else:
+        if not a.start or not a.end:
+            p.error('provide --start and --end, or --all-day')
+        try:
+            t1 = dt.datetime.combine(a.date, dt.time.fromisoformat(a.start)).astimezone()
+            t2 = dt.datetime.combine(a.date, dt.time.fromisoformat(a.end)).astimezone()
+        except ValueError:
+            p.error('invalid time; use HH:MM')
+        if t2 <= t1:
+            p.error('end must be after start on the same date')
+        start = 'DTSTART:' + t1.astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        end = 'DTEND:' + t2.astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    def esc(v):
+        return v.replace('\\', '\\\\').replace('\r\n', '\n').replace('\r', '\n').replace('\n', '\\n').replace(';', '\\;').replace(',', '\\,')
+    now = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    uid = str(uuid.uuid4())
+    lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//calctl//EN', 'BEGIN:VEVENT',
+             'UID:' + uid, 'DTSTAMP:' + now, start, end, 'SUMMARY:' + esc(a.title)]
+    if a.repeat:
+        rule = 'RRULE:FREQ=' + a.repeat.upper() + ';INTERVAL=' + str(a.interval)
+        if a.count is not None:
+            rule += ';COUNT=' + str(a.count)
+        else:
+            if a.all_day:
+                until = a.until.strftime('%Y%m%d')
+            else:
+                last = dt.datetime.combine(a.until, dt.time.max).astimezone()
+                until = last.astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+            rule += ';UNTIL=' + until
+        lines.append(rule)
+    if a.location:
+        lines.append('LOCATION:' + esc(a.location))
+    if a.description:
+        lines.append('DESCRIPTION:' + esc(a.description))
+    lines += ['END:VEVENT', 'END:VCALENDAR']
+    payload = '\r\n'.join(lines) + '\r\n'
+    registry = EDataServer.SourceRegistry.new_sync(None)
+    sources = [s for s in registry.list_sources(EDataServer.SOURCE_EXTENSION_CALENDAR)
+               if registry.check_enabled(s) and (s.get_uid() == a.calendar or s.get_display_name() == a.calendar)]
+    if len(sources) != 1:
+        p.error('calendar not found or ambiguous; use UID from calctl calendars')
+    source = sources[0]
+    # Check every occurrence, including all-day events, before writing.
+    # Bound the work even when a distant --until is supplied.
+    step = dt.timedelta(days=(7 if a.repeat == 'weekly' else 1) * a.interval)
+    dates = []
+    day = a.date
+    while True:
+        if a.until is not None and day > a.until:
+            break
+        dates.append(day)
+        if not a.repeat or (a.count is not None and len(dates) >= a.count):
+            break
+        if len(dates) >= 1000:
+            p.error('recurrence exceeds 1000 occurrences')
+        day += step
+    client = ECal.Client.connect_sync(source, ECal.ClientSourceType.EVENTS, 10, None)
+    conflicts = []
+    fmt = lambda t: t.astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    for day in dates:
+        if a.all_day:
+            left = dt.datetime.combine(day, dt.time.min).astimezone()
+            right = dt.datetime.combine(day + dt.timedelta(days=1), dt.time.min).astimezone()
+        else:
+            left = dt.datetime.combine(day, dt.time.fromisoformat(a.start)).astimezone()
+            right = dt.datetime.combine(day, dt.time.fromisoformat(a.end)).astimezone()
+        q = f'(occur-in-time-range? (make-time "{fmt(left)}") (make-time "{fmt(right)}"))'
+        ok, overlaps = client.get_object_list_as_comps_sync(q, None)
+        if not ok:
+            raise RuntimeError('Cannot check calendar conflicts')
+        if overlaps:
+            names = ', '.join(e.get_summary().get_value() if e.get_summary() else '(untitled)' for e in overlaps)
+            conflicts.append(day.isoformat() + ': ' + names)
+    if conflicts and not a.allow_conflict:
+        p.error('overlapping events: ' + '; '.join(conflicts) + '; use --allow-conflict to override')
+    if conflicts:
+        print('Warning: overlapping events:', '; '.join(conflicts))
+    if a.repeat:
+        print('Checked', len(dates), 'occurrences in selected calendar.')
+    if a.dry_run:
+        print('Dry run: no event created. Calendar:', source.get_display_name())
+        print(payload)
+        return
+    client = ECal.Client.connect_sync(source, ECal.ClientSourceType.EVENTS, 10, None)
+    component = ECal.Component.new_from_string('\r\n'.join(lines[3:-1]) + '\r\n')
+    if not component:
+        raise RuntimeError('Invalid calendar event')
+    ok, event_uid = client.create_object_sync(component.get_icalcomponent(), ECal.OperationFlags.NONE, None)
+    if not ok:
+        raise RuntimeError('Could not create event')
+    print('Created:', a.title, '|', source.get_display_name(), '| UID:', event_uid)
+
+
+
+def manage_event(command, argv):
+    p = argparse.ArgumentParser(prog='calctl ' + command)
+    p.add_argument('--calendar', required=True, help='exact calendar name or UID')
+    if command == 'list-ids':
+        p.add_argument('--date', type=date_arg, default=dt.date.today())
+    else:
+        p.add_argument('uid')
+        p.add_argument('--scope', choices=['this', 'all'], help='recurring event scope')
+        p.add_argument('--instance', help='original occurrence start, ISO local date/time (e.g. 2026-12-23T14:00)')
+        p.add_argument('--dry-run', action='store_true')
+        if command == 'delete':
+            p.add_argument('--yes', action='store_true', help='confirm deletion')
+        else:
+            p.add_argument('--date', type=date_arg)
+            p.add_argument('--start')
+            p.add_argument('--end')
+            p.add_argument('--title')
+            p.add_argument('--location')
+            p.add_argument('--description')
+    a = p.parse_args(argv)
+    registry = EDataServer.SourceRegistry.new_sync(None)
+    sources = [s for s in registry.list_sources(EDataServer.SOURCE_EXTENSION_CALENDAR)
+               if registry.check_enabled(s) and (s.get_uid() == a.calendar or s.get_display_name() == a.calendar)]
+    if len(sources) != 1:
+        p.error('calendar not found or ambiguous; use calendar UID')
+    source = sources[0]
+    client = ECal.Client.connect_sync(source, ECal.ClientSourceType.EVENTS, 10, None)
+    if command == 'list-ids':
+        first = dt.datetime.combine(a.date, dt.time.min).astimezone()
+        last = dt.datetime.combine(a.date + dt.timedelta(days=1), dt.time.min).astimezone()
+        fmt = lambda t: t.astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        query = f'(occur-in-time-range? (make-time "{fmt(first)}") (make-time "{fmt(last)}"))'
+        ok, events = client.get_object_list_as_comps_sync(query, None)
+        if not ok:
+            raise RuntimeError('Cannot read calendar')
+        for event in events:
+            summary = event.get_summary()
+            print(event.get_uid(), summary.get_value() if summary else '(untitled)')
+        return
+    ok, component = client.get_object_sync(a.uid, None, None)
+    if not ok or not component:
+        raise RuntimeError('Event not found')
+    # Recurring series require explicit occurrence selection; do not modify them yet.
+    import gi
+    gi.require_version('ICalGLib', '3.0')
+    from gi.repository import ICalGLib as I
+    if component.isa() != I.ComponentKind.VEVENT_COMPONENT:
+        raise RuntimeError('Expected a VEVENT')
+    recurring = bool(component.get_first_property(I.PropertyKind.RRULE_PROPERTY) or component.get_first_property(I.PropertyKind.RDATE_PROPERTY) or component.get_first_property(I.PropertyKind.RECURRENCEID_PROPERTY))
+    rid = None
+    if recurring:
+        if not a.scope:
+            p.error('recurring event: specify --scope this or --scope all')
+        if a.scope == 'this':
+            if not a.instance:
+                p.error('--scope this requires --instance (original occurrence start)')
+            try:
+                when = dt.datetime.fromisoformat(a.instance).astimezone()
+            except ValueError:
+                p.error('invalid --instance; use ISO local date/time')
+            matches = []
+            def find_instance(c, start, end, *_):
+                if c.get_uid() == a.uid:
+                    t = dt.datetime.fromtimestamp(start.as_timet(), dt.timezone.utc).astimezone()
+                    if t == when:
+                        matches.append((c.clone(), start.as_ical_string()))
+                return True
+            client.generate_instances_sync(int(when.timestamp())-1, int(when.timestamp())+1, None, find_instance, None)
+            if len(matches) != 1:
+                p.error('occurrence not found or ambiguous')
+            component, rid = matches[0]
+            if component.get_dtstart().is_date():
+                p.error('single all-day occurrence editing/deletion is not supported yet')
+            try:
+                found, existing = client.get_object_sync(a.uid, rid, None)
+            except GLib.Error:
+                found, existing = False, None
+            if found and existing and existing.get_first_property(I.PropertyKind.RECURRENCEID_PROPERTY):
+                component = existing
+            for kind in (I.PropertyKind.RRULE_PROPERTY, I.PropertyKind.RDATE_PROPERTY, I.PropertyKind.EXRULE_PROPERTY, I.PropertyKind.EXDATE_PROPERTY):
+                prop = component.get_first_property(kind)
+                while prop:
+                    component.remove_property(prop)
+                    prop = component.get_first_property(kind)
+            component.set_recurrenceid(I.Time.new_from_string(rid))
+        elif a.instance:
+            p.error('--instance is only valid with --scope this')
+    elif a.scope or a.instance:
+        p.error('scope and instance apply only to recurring events')
+    mod = ECal.ObjModType.ALL if recurring and a.scope == 'all' else ECal.ObjModType.THIS
+    if command == 'delete':
+        print('Delete:', component.get_summary(), '|', source.get_display_name(), '| UID:', a.uid)
+        if a.dry_run:
+            print('Dry run: no changes made.')
+            return
+        if not a.yes:
+            p.error('pass --yes to confirm deletion')
+        if not client.remove_object_sync(a.uid, rid, mod, ECal.OperationFlags.NONE, None):
+            raise RuntimeError('Delete failed')
+        print('Deleted.')
+        return
+    if a.title is None and a.location is None and a.description is None and not (a.date or a.start or a.end):
+        p.error('provide at least one field to edit')
+    if a.date or a.start or a.end:
+        if not (a.date and a.start and a.end):
+            p.error('time changes require --date, --start and --end together')
+        try:
+            start = dt.datetime.combine(a.date, dt.time.fromisoformat(a.start)).astimezone()
+            end = dt.datetime.combine(a.date, dt.time.fromisoformat(a.end)).astimezone()
+        except ValueError:
+            p.error('invalid time; use HH:MM')
+        if end <= start:
+            p.error('end must be after start')
+        if component.get_dtstart().is_date():
+            p.error('changing all-day events to timed events is not supported yet')
+        fmt = lambda t: t.astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        component.set_dtstart(I.Time.new_from_string(fmt(start)))
+        component.set_dtend(I.Time.new_from_string(fmt(end)))
+    if a.title is not None:
+        if not a.title.strip():
+            p.error('title must not be empty')
+        component.set_summary(a.title)
+    if a.location is not None:
+        component.set_location(a.location)
+    if a.description is not None:
+        component.set_description(a.description)
+    if a.dry_run:
+        print('Dry run: no changes made.')
+        print(component.as_ical_string())
+        return
+    # Some CalDAV backends propagate ALL changes into detached instances.
+    # Preserve the original detached components before modifying the master.
+    saved = []
+    if recurring and a.scope == 'all':
+        ok, items = client.get_objects_for_uid_sync(a.uid, None)
+        if not ok:
+            raise RuntimeError('Cannot snapshot recurring exceptions; edit aborted')
+        for item in items:
+            c = item.get_icalcomponent()
+            if c.get_first_property(I.PropertyKind.RECURRENCEID_PROPERTY):
+                saved.append(c.clone())
+    if not client.modify_object_sync(component, mod, ECal.OperationFlags.NONE, None):
+        raise RuntimeError('Edit failed')
+    for override in saved:
+        if not client.modify_object_sync(override, ECal.ObjModType.THIS, ECal.OperationFlags.NONE, None):
+            raise RuntimeError('Series updated but restoring an exception failed; inspect calendar')
+    print('Updated:', a.uid, '|', source.get_display_name())
+
+
+
+def date_arg(value):
+    if value == 'today':
+        return dt.date.today()
+    if value == 'tomorrow':
+        return dt.date.today() + dt.timedelta(days=1)
+    return dt.date.fromisoformat(value)
+
+def default_calendar():
+    import os
+    from pathlib import Path
+    path = Path.home() / '.config/calctl/default-calendar'
+    return path.read_text().strip() if path.exists() else None
+
+def select_calendar(registry, name):
+    sources = [s for s in registry.list_sources(EDataServer.SOURCE_EXTENSION_CALENDAR)
+               if registry.check_enabled(s) and (s.get_uid() == name or s.get_display_name() == name)]
+    if len(sources) != 1:
+        raise ValueError('calendar not found or ambiguous; use calendar UID')
+    return sources[0]
+
+def expanded_events(client, begin, end):
+    """Use EDS recurrence expansion, including exceptions and detached instances."""
+    rows = []
+    overrides = {}
+    def detached(uid):
+        if uid not in overrides:
+            found = {}
+            ok, components = client.get_objects_for_uid_sync(uid, None)
+            if not ok:
+                raise RuntimeError('Cannot read recurring event exceptions')
+            for item in components:
+                c = item.get_icalcomponent()
+                if c.get_first_property(I.PropertyKind.RECURRENCEID_PROPERTY):
+                    rid = c.get_recurrenceid()
+                    found[rid.as_ical_string()] = c.clone()
+            overrides[uid] = found
+        return overrides[uid]
+    def collect(component, start, finish, *_):
+        summary = component.get_summary()
+        title = summary or '(untitled)'
+        uid = component.get_uid() or ''
+        all_day = start.is_date()
+        def local(t):
+            if t.is_date():
+                raw = t.as_ical_string()
+                return dt.datetime.strptime(raw, '%Y%m%d').astimezone()
+            return dt.datetime.fromtimestamp(t.as_timet(), dt.timezone.utc).astimezone()
+        # EDS can expand the master even when a detached override exists.
+        # Match the original recurrence ID, not the possibly moved DTSTART.
+        if component.get_first_property(I.PropertyKind.RRULE_PROPERTY) or component.get_first_property(I.PropertyKind.RDATE_PROPERTY):
+            override = detached(uid).get(start.as_ical_string())
+            if override:
+                title = override.get_summary() or '(untitled)'
+                start = override.get_dtstart()
+                finish = override.get_dtend()
+                all_day = start.is_date()
+        rows.append((local(start), local(finish), title, uid, all_day))
+        return True
+    client.generate_instances_sync(int(begin.timestamp()), int(end.timestamp()), None, collect, None)
+    return rows
+
+def agenda_command(command, argv):
+    p = argparse.ArgumentParser(prog='calctl ' + command)
+    p.add_argument('--date', type=date_arg, default=dt.date.today())
+    p.add_argument('--days', type=int, default=7 if command == 'search' else 1)
+    p.add_argument('--calendar')
+    if command == 'search':
+        p.add_argument('query')
+    if command == 'free':
+        p.add_argument('--start', default='09:00')
+        p.add_argument('--end', default='17:00')
+    a = p.parse_args(argv)
+    if not 1 <= a.days <= 366:
+        p.error('--days must be 1–366')
+    registry = EDataServer.SourceRegistry.new_sync(None)
+    sources = [select_calendar(registry, a.calendar)] if a.calendar else [
+        s for s in registry.list_sources(EDataServer.SOURCE_EXTENSION_CALENDAR)
+        if registry.check_enabled(s) and s.get_extension(EDataServer.SOURCE_EXTENSION_CALENDAR).get_backend_name() in ('local','caldav')
+        and s.get_display_name() != 'Holidays in Thailand']
+    begin = dt.datetime.combine(a.date, dt.time.min).astimezone()
+    end = dt.datetime.combine(a.date + dt.timedelta(days=a.days), dt.time.min).astimezone()
+    fmt = lambda t: t.astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    query = f'(occur-in-time-range? (make-time "{fmt(begin)}") (make-time "{fmt(end)}"))'
+    rows = []
+    for source in sources:
+        client = ECal.Client.connect_sync(source, ECal.ClientSourceType.EVENTS, 10, None)
+        for x,y,title,uid,allday in expanded_events(client, begin, end):
+            if command == 'search' and a.query.casefold() not in title.casefold():
+                continue
+            rows.append((x,y,title,source.get_display_name(),uid,allday))
+    if command == 'free':
+        try:
+            t1,t2 = dt.time.fromisoformat(a.start),dt.time.fromisoformat(a.end)
+        except ValueError:
+            p.error('use HH:MM')
+        if t2 <= t1:
+            p.error('--end must be after --start')
+        for i in range(a.days):
+            day = a.date + dt.timedelta(days=i)
+            cursor = dt.datetime.combine(day,t1).astimezone()
+            limit = dt.datetime.combine(day,t2).astimezone()
+            for x,y,*_ in sorted(rows):
+                if y <= cursor or x >= limit:
+                    continue
+                if x > cursor:
+                    print(cursor.strftime('%Y-%m-%d %H:%M'), '–', x.strftime('%H:%M'))
+                cursor = max(cursor,y)
+            if cursor < limit:
+                print(cursor.strftime('%Y-%m-%d %H:%M'), '–', limit.strftime('%H:%M'))
+        return
+    for x,y,title,name,uid,allday in sorted(rows):
+        print(x.strftime('%Y-%m-%d'), 'All day' if allday else x.strftime('%H:%M'), title, '|', name, '|', uid)
+    if not rows:
+        print('No events.')
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ('search', 'agenda', 'free'):
+        agenda_command(sys.argv[1], sys.argv[2:])
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == 'default':
+        from pathlib import Path
+        p = argparse.ArgumentParser(prog='calctl default')
+        p.add_argument('calendar', nargs='?')
+        a = p.parse_args(sys.argv[2:])
+        if a.calendar:
+            r = EDataServer.SourceRegistry.new_sync(None)
+            source = select_calendar(r, a.calendar)
+            path = Path.home() / '.config/calctl/default-calendar'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source.get_uid() + chr(10))
+        print('Default calendar:', default_calendar() or '(not set)')
+        return
+    if len(sys.argv) > 1 and sys.argv[1] in ('edit', 'delete', 'list-ids'):
+        manage_event(sys.argv[1], sys.argv[2:])
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == 'add':
+        add_event(sys.argv[2:])
+        return
+    p = argparse.ArgumentParser(prog='calctl', description='GNOME Calendar CLI', epilog='Create events: calctl add --help')
+    p.add_argument('command', choices=['calendars', 'today', 'tomorrow', 'week'])
+    p.add_argument('--duplicates', action='store_true', help='show each calendar entry separately')
+    args = p.parse_args()
+    registry = EDataServer.SourceRegistry.new_sync(None)
+    sources = registry.list_sources(EDataServer.SOURCE_EXTENSION_CALENDAR)
+    if args.command == 'calendars':
+        for s in sources:
+            parent = registry.ref_source(s.get_parent()) if s.get_parent() else None
+            account = parent.get_display_name() if parent else 'unknown'
+            backend = s.get_extension(EDataServer.SOURCE_EXTENSION_CALENDAR).get_backend_name()
+            print(s.get_uid(), s.get_display_name(), 'enabled' if registry.check_enabled(s) else 'disabled',
+                  '| account:', account, '| backend:', backend)
+        return
+    today = dt.date.today()
+    first = today + dt.timedelta(days=1 if args.command == 'tomorrow' else 0)
+    last = first + dt.timedelta(days=7 if args.command == 'week' else 1)
+    def stamp(d):
+        return dt.datetime.combine(d, dt.time.min).astimezone().astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    query = f'(occur-in-time-range? (make-time "{stamp(first)}") (make-time "{stamp(last)}"))'
+    groups = {}
+    for s in sources:
+        if not registry.check_enabled(s):
+            continue
+        client = ECal.Client.connect_sync(s, ECal.ClientSourceType.EVENTS, 10, None)
+        begin = dt.datetime.combine(first, dt.time.min).astimezone()
+        end = dt.datetime.combine(last, dt.time.min).astimezone()
+        for x,y,title,uid,allday in expanded_events(client, begin, end):
+            begin_key = x.strftime('%Y%m%d') if allday else x.strftime('%Y%m%dT%H%M%S')
+            finish = y.strftime('%Y%m%d') if allday else y.strftime('%Y%m%dT%H%M%S')
+            key = (begin_key, finish, '', '', title)
+            if args.duplicates:
+                key += (s.get_uid(), uid)
+            groups.setdefault(key, {})[s.get_uid()] = s.get_display_name()
+    if not groups:
+        print('No events.')
+        return
+    for key, calendars in sorted(groups.items()):
+        begin, finish, tz, endtz, title = key[:5]
+        try:
+            day = dt.datetime.strptime(begin[:8], '%Y%m%d').date().strftime('%a %d %b')
+            time = 'All day' if len(begin) == 8 else begin[9:11] + ':' + begin[11:13]
+        except ValueError:
+            day, time = 'Unknown date', 'Unknown time'
+        names = sorted(calendars.values())
+        source = ', '.join(names) if args.duplicates else (f'{len(calendars)} calendars' if len(calendars) > 1 else names[0])
+        print(f'{day}  {time}  {title}  [{source}]')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as exc:
+        print('calctl:', exc, file=sys.stderr)
+        sys.exit(1)
